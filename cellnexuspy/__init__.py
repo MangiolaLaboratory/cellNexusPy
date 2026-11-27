@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import itertools
 import os
 import re
@@ -6,6 +8,9 @@ import sys
 import warnings
 from pathlib import Path
 from typing import Iterable, Literal, Sequence
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import anndata as ad
 import numpy as np
@@ -16,7 +21,9 @@ import requests
 import cellxgene_census
 from appdirs import user_cache_dir
 from tqdm import tqdm
+from urllib3.util.retry import Retry
 
+from requests.adapters import HTTPAdapter
 
 REMOTE_URL = "https://object-store.rc.nectar.org.au/v1/AUTH_06d6e008e3e642da99d806ba3ea629c5"
 ASSAY_URL = "{}/cellNexus-anndata".format(REMOTE_URL)
@@ -26,11 +33,142 @@ SAMPLE_DATABASE_URL = "sample_hca2024_v2.4.0.parquet"
 #CENSUS_SAMPLE_METADATA_URL = "{}/cellNexus-metadata/census_sample_metadata.2.3.0.parquet".format(REMOTE_URL)
 MIN_EXPECTED_SIZE = 5000000
 
+TIMEOUT = (10, 60)
+MAX_ATTEMPTS = 5
+CHUNK_SIZE = 1024 * 1024  # 1 MiB
+DEFAULT_MAX_WORKERS = int(os.environ.get("CELLNEXUS_MAX_WORKERS", 8))
+ 
+_thread_local = threading.local()
+
 assay_map = {"counts": "counts", "cpm": "cpm", "sct": "sct"}
 
 duckdb.DuckDBPyRelation.get_anndata = lambda self, **kwargs: get_anndata(self, **kwargs)
 duckdb.DuckDBPyRelation.get_pseudobulk = lambda self, **kwargs: get_pseudobulk(self, **kwargs)
 
+def _session() -> requests.Session:
+    """One Session per thread (Session objects are not guaranteed thread-safe)."""
+    s = getattr(_thread_local, "session", None)
+    if s is None:
+        retry = Retry(
+            total=MAX_ATTEMPTS,
+            backoff_factor=1.0,  # 1, 2, 4, 8 s ...
+            status_forcelist=(429, 500, 502, 503, 504),
+            allowed_methods=frozenset({"GET", "HEAD"}),
+            respect_retry_after_header=True,
+        )
+        adapter = HTTPAdapter(max_retries=retry, pool_connections=4, pool_maxsize=4)
+        s = requests.Session()
+        s.mount("https://", adapter)
+        s.mount("http://", adapter)
+        _thread_local.session = s
+    return s
+ 
+ 
+def is_h5_complete(path: Path) -> bool:
+    """True if an HDF5/h5ad file opens cleanly (HDF5 rejects truncated files)."""
+    try:
+        import h5py
+ 
+        with h5py.File(path, "r"):
+            return True
+    except Exception:
+        return False
+ 
+ 
+def download_file(url: str, dest: Path, progress: bool = True) -> Path:
+    """Download ``url`` to ``dest`` atomically, with timeouts, retries and resume.
+ 
+    Does nothing if ``dest`` already exists.
+    """
+    dest = Path(dest)
+    if dest.exists():
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+ 
+    last_err: Exception | None = None
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            offset = part.stat().st_size if part.exists() else 0
+            headers = {"Range": f"bytes={offset}-"} if offset else {}
+            with _session().get(
+                url, stream=True, allow_redirects=True, timeout=TIMEOUT, headers=headers
+            ) as r:
+                if r.status_code == 416:  # .part is already complete or invalid
+                    part.unlink(missing_ok=True)
+                    continue
+                r.raise_for_status()
+                if offset and r.status_code != 206:  # server ignored Range
+                    offset = 0
+                length = r.headers.get("Content-Length")
+                expected = offset + int(length) if length is not None else None
+ 
+                bar = tqdm(
+                    total=expected, initial=offset, unit="B", unit_scale=True,
+                    desc=dest.name, leave=False, disable=not progress,
+                )
+                with bar, part.open("ab" if offset else "wb") as fh:
+                    for chunk in r.iter_content(chunk_size=CHUNK_SIZE):
+                        fh.write(chunk)
+                        bar.update(len(chunk))
+ 
+            size = part.stat().st_size
+            if expected is not None and size != expected:
+                raise IOError(f"incomplete download: got {size} of {expected} bytes")
+            os.replace(part, dest)  # atomic on the same filesystem
+            return dest
+        except (requests.RequestException, IOError) as e:
+            last_err = e
+            if attempt < MAX_ATTEMPTS:
+                wait = 2 ** (attempt - 1)
+                print(
+                    f"cellNexusPy says: download of {dest.name} failed ({e}); "
+                    f"retry {attempt}/{MAX_ATTEMPTS - 1} in {wait}s",
+                    file=sys.stderr,
+                )
+                time.sleep(wait)
+ 
+    raise RuntimeError(f"cellNexusPy says: failed to download {url}") from last_err
+ 
+ 
+def download_many(
+    jobs: Iterable[tuple[str, Path]],
+    max_workers: int | None = None,
+) -> list[Path]:
+    """Download ``(url, dest)`` pairs concurrently. Returns dest paths in input order.
+ 
+    All downloads are attempted; if any fail, a single error listing them is raised.
+    """
+    jobs = list(jobs)
+    todo = [(u, Path(d)) for u, d in jobs if not Path(d).exists()]
+    if todo:
+        workers = max(1, min(max_workers or DEFAULT_MAX_WORKERS, len(todo)))
+        print(
+            f"cellNexusPy says: downloading {len(todo)} file(s) with {workers} worker(s)",
+            file=sys.stderr,
+        )
+        errors: dict[Path, BaseException] = {}
+        # Per-file byte bars are hidden when parallel; one bar counts files.
+        per_file_bars = workers == 1
+        with ThreadPoolExecutor(max_workers=workers) as pool, tqdm(
+            total=len(todo), unit="file", desc="cellNexus"
+        ) as bar:
+            futures = {
+                pool.submit(download_file, u, d, per_file_bars): d for u, d in todo
+            }
+            for fut in as_completed(futures):
+                try:
+                    fut.result()
+                except BaseException as e:  # noqa: BLE001 - collect and report
+                    errors[futures[fut]] = e
+                bar.update(1)
+        if errors:
+            listing = "\n".join(f"  {p.name}: {e.__cause__ or e}" for p, e in errors.items())
+            raise RuntimeError(
+                f"cellNexusPy says: {len(errors)} of {len(todo)} download(s) failed; "
+                f"re-run to resume them:\n{listing}"
+            )
+    return [Path(d) for _, d in jobs]
 
 def is_parquet_valid(parquet_file):
     try:
@@ -46,15 +184,9 @@ def _get_default_cache_dir() -> Path:
 
     # helper function to download file over http/https
 def _sync_remote_file(full_url: str, output_file: Path):
-    if not output_file.exists():
-        output_dir = output_file.parent
-        output_dir.mkdir(parents=True, exist_ok=True)
-        print(f"Downloading {full_url} to {output_file}", file=sys.stderr)
-        req = requests.get(full_url, stream=True, allow_redirects=True)
-        req.raise_for_status()
-        pbar = tqdm(total=int(req.headers.get("Content-Length", 0)))
-        with pbar.wrapattr(req.raw, "read") as src, output_file.open("wb") as dest:
-            shutil.copyfileobj(src, dest)
+    warnings.warn("_sync_remote_file is deprecated; use cellnexuspy.download.download_file",
+                  DeprecationWarning, stacklevel=2)
+    download_file(full_url, Path(output_file))
             
 def get_metadata_url(filename: str) -> str:
     r""" Helper function to construct the full URL for a given metadata filename. This allows users to easily access different metadata files by providing just the filename.
@@ -110,9 +242,8 @@ def get_metadata(
     if not parquet_local.exists() or not is_parquet_valid(parquet_local):
         print("File is missing or corrupted. Re-downloading...")
         parquet_local.unlink(missing_ok=True)  # Delete the corrupted file
-        _sync_remote_file(parquet_url, parquet_local)  # Re-download
-    
-    _sync_remote_file(parquet_url, parquet_local)
+        download_file(parquet_url, parquet_local, progress=True)
+
     conn = duckdb.connect()
     return conn, conn.from_parquet(str(parquet_local))
 
@@ -233,18 +364,25 @@ def sync_assay_files(
     atlas: str = "",
     cell_aggregation: str = "",
     files: Iterable[str] = [],
+    max_workers: int | None = None,
 ):
+    jobs = _assay_jobs(url, cache_dir, atlas, cell_aggregation, subdir, files)
+    for path in download_many(jobs, max_workers=max_workers):
+        yield subdir, path
+
+def _assay_jobs(url, cache_dir, atlas, cell_aggregation, subdir, files):
+    jobs = []
     for file in files:
         if cell_aggregation == "single_cell":
             sub_url = f"{url}/{atlas}/{subdir}/{file}"
         else:
             sub_url = f"{url}/{atlas}/{cell_aggregation}/{subdir}/{file}"
-        output_filepath = cache_dir / atlas / cell_aggregation / subdir / file
-
-        if not output_filepath.exists() or os.path.getsize(output_filepath) < MIN_EXPECTED_SIZE:
-            _sync_remote_file(sub_url, output_filepath)
-
-        yield subdir, output_filepath
+        path = Path(cache_dir) / atlas / cell_aggregation / subdir / file
+        if path.exists() and not is_h5_complete(path):
+            print(f"cellNexusPy says: {path.name} is incomplete; re-downloading", file=sys.stderr)
+            path.unlink()
+        jobs.append((sub_url, path))
+    return jobs
         
 def filter_pseudobulk(file, data, coldata_columns):
     cells = data.filter("file_id_cellNexus_pseudobulk ="  + "'"+str(file).split("/")[-1]+"'").fetchdf()
@@ -308,7 +446,8 @@ def _anndata_constructor(
     assays: str = "counts",
     cell_aggregation: str = "single_cell",
     cache_directory: Path = _get_default_cache_dir(),
-    features: Iterable = slice(None, None, None)
+    features: Iterable = slice(None, None, None),
+    max_workers: int | None = None
 ) -> ad.AnnData:
     
     # error checking
@@ -348,23 +487,24 @@ def _anndata_constructor(
     
     features = _normalise_features(features)
 
+    jobs_by_assay = {
+    a: _assay_jobs(ASSAY_URL, cache_directory, atlas, cell_aggregation, a, files_to_read)
+        for a in assays_list
+    }
+    # One parallel batch across all assays (counts + cpm + sct overlap)
+    download_many([j for jobs in jobs_by_assay.values() for j in jobs], max_workers=max_workers)
+
+    if cell_aggregation == "pseudobulk":
+        read = lambda f: filter_pseudobulk(f, data, pseudobulk_coldata_columns)
+    elif cell_aggregation == "metacell_2":
+        read = lambda f: filter_metacell(f, data)
+    else:
+        read = lambda f: filter_single_cell(f, data)
+
     result = None
     keep_idx = None
     for assay in assays_list:
-        synced = sync_assay_files(
-            url=ASSAY_URL, cache_dir=cache_directory, atlas=atlas, subdir=assay, cell_aggregation=cell_aggregation, files=files_to_read
-        )
-
-        if cell_aggregation == "pseudobulk":
-            for _, files in itertools.groupby(synced, key=lambda x: x[0]):
-                ads = [filter_pseudobulk(file[1], data, pseudobulk_coldata_columns) for file in files]
-        elif cell_aggregation == "metacell_2":
-            for _, files in itertools.groupby(synced, key=lambda x: x[0]):
-                ads = [filter_metacell(file[1], data) for file in files]
-        else:
-            for _, files in itertools.groupby(synced, key=lambda x: x[0]):
-                ads = [filter_single_cell(file[1], data) for file in files]
-
+        ads = [read(path) for _, path in jobs_by_assay[assay]]
         # Decide which files to keep from the first assay and reuse that
         # selection for the others, so every layer has the same observations
         if keep_idx is None:

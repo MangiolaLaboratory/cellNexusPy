@@ -3,6 +3,35 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.0] - 2026-11-27
+
+### Added
+
+- "download_file" function: downloads go to a ".part" file first and are renamed only once complete, with timeouts, automatic retries (backoff on 429/5xx responses) and resume of interrupted downloads
+- "download_many" function to download several files in parallel; failed files are reported together at the end, and re-running resumes them
+- "max_workers" parameter in "sync_assay_files" and "_anndata_constructor" to set the number of parallel downloads
+- "CELLNEXUS_MAX_WORKERS" environment variable to set the default number of parallel downloads (default 8)
+- "is_h5_complete" function to detect truncated ".h5ad" files in the cache
+
+### Changed
+
+- Assay files for all requested assays ("counts", "cpm", "sct") are downloaded in one parallel batch before they are read
+- In parallel downloads, a single progress bar counts files instead of showing one bar per file
+- "get_metadata" downloads the parquet file only when it is missing or corrupted
+
+### Deprecated
+
+- "_sync_remote_file" function (use "download_file" instead)
+
+### Removed
+
+### Fixed
+
+- Truncated or incomplete cached ".h5ad" files are detected by opening them, instead of a minimum file-size check ("MIN_EXPECTED_SIZE"), and are downloaded again
+- Interrupted downloads no longer leave partial files in the cache that later look like complete ones
+
+### Security
+
 ## [0.6.0] - 2026-10-09
 
 ### Added
